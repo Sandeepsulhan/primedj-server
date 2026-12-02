@@ -565,6 +565,8 @@ async function refreshSellerStatus(djId, merchantId) {
     { headers: { Authorization: `Bearer ${token}` } }
   );
   const d = r.data;
+  // Debug (no personal data): which fields did PayPal return for this seller?
+  console.log('Seller status fields:', Object.keys(d).join(','), '| has primary_email:', !!d.primary_email);
   const scopes = (d.oauth_integrations || []).flatMap(o => (o.oauth_third_party || []).flatMap(t => t.scopes || []));
   const paymentsReceivable = d.payments_receivable === true;
   const primaryEmailConfirmed = d.primary_email_confirmed === true;

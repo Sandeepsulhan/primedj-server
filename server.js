@@ -838,7 +838,8 @@ async function capturePartnerOrder(req, res) {
         Authorization: `Bearer ${accessToken}`,
         'Content-Type': 'application/json',
         'PayPal-Partner-Attribution-Id': BN_CODE,
-        'PayPal-Auth-Assertion': authAssertion(merchantId),
+        // No PayPal-Auth-Assertion here: the order was created by the platform with the DJ as payee,
+        // so it must be captured by the platform too (asserting the seller gives RESOURCE_NOT_FOUND).
         'PayPal-Request-Id': crypto.randomUUID(),
       },
     }

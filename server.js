@@ -576,6 +576,7 @@ async function refreshSellerStatus(djId, merchantId) {
   const status = {
     paypalMerchantId: merchantId,
     paypalAccountEmail: d.primary_email || null,
+    paypalLegalName: d.legal_name || null,
     paypalPaymentsReceivable: paymentsReceivable,
     paypalPrimaryEmailConfirmed: primaryEmailConfirmed,
     paypalConsentGranted: consentGranted,
@@ -623,7 +624,7 @@ app.post('/api/partner/onboard', partnerOnly, requireDjAuth, async (req, res) =>
             rest_api_integration: {
               integration_method: 'PAYPAL',
               integration_type: 'THIRD_PARTY',
-              third_party_details: { features: ['PAYMENT', 'REFUND', 'PARTNER_FEE'] },
+              third_party_details: { features: ['PAYMENT', 'REFUND', 'PARTNER_FEE', 'ACCESS_MERCHANT_INFORMATION'] },
             },
           },
         }],
@@ -674,6 +675,7 @@ app.get('/api/partner/status', partnerOnly, requireDjAuth, async (req, res) => {
       connected: true,
       merchantId: s.paypalMerchantId,
       email: s.paypalAccountEmail,
+      legalName: s.paypalLegalName,
       scopes: s.paypalScopes,
       ready: s.paypalReadyToTransact,
       message: sellerMessage(s),

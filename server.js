@@ -41,6 +41,10 @@ app.get('/dj/:djId', async (req, res) => {
       minTip: data.minTip || 0,
       freeRequests: data.freeRequests || 2,
       paypalMerchantId: data.paypalMerchantId || null,
+      // Partner mode: only offer PayPal checkout when the DJ's account is verified ready
+      partnerMode: PARTNER_MODE,
+      paypalReady: PARTNER_MODE ? !!data.paypalReadyToTransact : true,
+      paypalClientId: PARTNER_MODE ? process.env.PAYPAL_CLIENT_ID : null,
     });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -155,8 +159,17 @@ app.post('/requests', async (req, res) => {
       if (!promo) return res.status(400).json({ error: 'Invalid promo code' });
     }
 
+    // Partner mode: tips are paid straight to the DJ's PayPal, so record which account
+    // (for refunds) and exclude them from the old batched payouts.
+    let directMerchantId = null;
+    if (PARTNER_MODE && paymentIntentId && tipAmount > 0) {
+      const djSnap = await db.collection('users').doc(djId).get();
+      directMerchantId = djSnap.exists ? (djSnap.data().paypalMerchantId || null) : null;
+    }
+
     const request = {
       ...(promo ? { promoCode: promo.id } : {}),
+      ...(directMerchantId ? { paypalMerchantId: directMerchantId, paypalPayoutStatus: 'direct' } : {}),
       djId,
       song: songName,
       artist: artistName || '',
@@ -234,10 +247,15 @@ app.patch('/requests/:requestId', async (req, res) => {
     if (status === 'declined' && requestData.paymentIntentId && requestData.tipAmount > 0) {
       try {
         const accessToken = await getAccessToken();
+        const refundHeaders = { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' };
+        if (PARTNER_MODE && requestData.paypalMerchantId) {
+          // Refund on behalf of the DJ whose account received the tip
+          refundHeaders['PayPal-Auth-Assertion'] = authAssertion(requestData.paypalMerchantId);
+        }
         await axios.post(
           `${PAYPAL_API}/v2/payments/captures/${requestData.paymentIntentId}/refund`,
           {},
-          { headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' } }
+          { headers: refundHeaders }
         );
         console.log(`PayPal refund issued for capture: ${requestData.paymentIntentId}`);
       } catch (refundError) {
@@ -297,6 +315,8 @@ app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
 
 // ---- PayPal Multiparty: Onboarding Completion ----
 app.get('/api/paypal/onboarding-complete', async (req, res) => {
+  // Unsafe: it trusts query params. Replaced by /api/partner/onboarding-return in partner mode.
+  if (PARTNER_MODE) return res.status(410).send('Use the new onboarding flow.');
   try {
     const { dj: djId, merchantId, merchantIdInPayPal } = req.query;
     const finalMerchantId = merchantIdInPayPal || merchantId;
@@ -317,7 +337,13 @@ app.get('/api/paypal/onboarding-complete', async (req, res) => {
 });
 
 const axios = require('axios');
-const { getAccessToken, PAYPAL_API } = require('./paypalClient');
+const { getAccessToken, PAYPAL_API, BN_CODE, authAssertion } = require('./paypalClient');
+
+// PARTNER_MODE=true turns on the PayPal Complete Payments (partner) flow:
+// tips go to the DJ's own PayPal account and PrimeDJ takes a platform fee.
+// Leave it off on the live server until PayPal certifies the integration.
+const PARTNER_MODE = process.env.PARTNER_MODE === 'true';
+const PLATFORM_FEE_RATE = 0.05;
 
 // ---- PayPal Multiparty: DJ Onboarding ----
 app.post('/api/paypal/onboard-dj', async (req, res) => {
@@ -375,7 +401,7 @@ app.post('/api/paypal/run-payouts', requireAdmin, async (req, res) => {
 
     snap.forEach(doc => {
       const data = doc.data();
-      if (data.paypalPayoutStatus === 'paid') return;
+      if (data.paypalPayoutStatus) return; // 'paid' (batched) or 'direct' (partner flow) = already settled
       const djId = data.djId;
       if (!djId) return;
       owedByDj[djId] = (owedByDj[djId] || 0) + data.tipAmount;
@@ -455,6 +481,7 @@ app.post('/api/paypal/create-order', async (req, res) => {
     if (!tipAmount || tipAmount <= 0) {
       return res.status(400).json({ error: 'A positive tipAmount is required' });
     }
+    if (PARTNER_MODE) return await createPartnerOrder(req, res);
     const accessToken = await getAccessToken();
 
     const response = await axios.post(
@@ -483,6 +510,7 @@ app.post('/api/paypal/capture-order', async (req, res) => {
   try {
     const { orderId } = req.body;
     if (!orderId) return res.status(400).json({ error: 'orderId is required' });
+    if (PARTNER_MODE) return await capturePartnerOrder(req, res);
     const accessToken = await getAccessToken();
 
     const response = await axios.post(
@@ -498,3 +526,315 @@ app.post('/api/paypal/capture-order', async (req, res) => {
     res.status(500).json({ error: 'Failed to capture PayPal order' });
   }
 });
+
+// ═══════════════════════════════════════════════════════════
+//  PARTNER MODE — PayPal Complete Payments (Connected Path)
+//  Only active when PARTNER_MODE=true
+// ═══════════════════════════════════════════════════════════
+const PARTNER_MERCHANT_ID = process.env.PAYPAL_PARTNER_MERCHANT_ID; // payer ID of the API-caller account
+const SERVER_URL = process.env.PUBLIC_SERVER_URL || 'https://primedj-server-production.up.railway.app';
+const SITE_URL = process.env.SITE_URL || 'https://primedj.app';
+
+function partnerOnly(req, res, next) {
+  if (!PARTNER_MODE) return res.status(404).json({ error: 'Not found' });
+  next();
+}
+
+// DJ must be signed in (Firebase ID token). The DJ's ID is the Firebase UID, never a client-supplied value.
+async function requireDjAuth(req, res, next) {
+  try {
+    const header = req.get('authorization') || '';
+    const token = header.startsWith('Bearer ') ? header.slice(7) : null;
+    if (!token) return res.status(401).json({ error: 'Sign in required' });
+    const decoded = await admin.auth().verifyIdToken(token);
+    const snap = await db.collection('users').doc(decoded.uid).get();
+    if (!snap.exists) return res.status(403).json({ error: 'No DJ profile found' });
+    req.djId = decoded.uid;
+    req.djData = snap.data();
+    next();
+  } catch (e) {
+    res.status(401).json({ error: 'Invalid session' });
+  }
+}
+
+// Ask PayPal for the seller's current state and store it on the DJ profile.
+async function refreshSellerStatus(djId, merchantId) {
+  const token = await getAccessToken();
+  const r = await axios.get(
+    `${PAYPAL_API}/v1/customer/partners/${PARTNER_MERCHANT_ID}/merchant-integrations/${merchantId}`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  const d = r.data;
+  const scopes = (d.oauth_integrations || []).flatMap(o => (o.oauth_third_party || []).flatMap(t => t.scopes || []));
+  const paymentsReceivable = d.payments_receivable === true;
+  const primaryEmailConfirmed = d.primary_email_confirmed === true;
+  const consentGranted = (d.oauth_integrations || []).length > 0;
+  const ready = paymentsReceivable && primaryEmailConfirmed && consentGranted;
+
+  const status = {
+    paypalMerchantId: merchantId,
+    paypalAccountEmail: d.primary_email || null,
+    paypalPaymentsReceivable: paymentsReceivable,
+    paypalPrimaryEmailConfirmed: primaryEmailConfirmed,
+    paypalConsentGranted: consentGranted,
+    paypalScopes: scopes,
+    paypalReadyToTransact: ready,
+    paypalStatusCheckedAt: admin.firestore.FieldValue.serverTimestamp(),
+  };
+  await db.collection('users').doc(djId).update(status);
+  return { ...status, paypalStatusCheckedAt: undefined };
+}
+
+function sellerMessage(s) {
+  if (s.paypalReadyToTransact) return 'Your PayPal account is connected and ready to receive tips.';
+  if (!s.paypalPrimaryEmailConfirmed) return 'Attention: Please confirm your email address on https://www.paypal.com/businessprofile/settings in order to receive payments! You currently cannot receive payments.';
+  if (!s.paypalPaymentsReceivable) return 'Attention: You currently cannot receive payments due to restriction on your PayPal account. Please reach out to PayPal Customer Support or connect to https://www.paypal.com for more information.';
+  if (!s.paypalConsentGranted) return 'There is an issue with your PayPal onboarding. Please connect again and grant PrimeDJ permission.';
+  return 'Your PayPal connection is not ready yet.';
+}
+
+// 1) DJ starts onboarding → returns PayPal sign-up link
+app.post('/api/partner/onboard', partnerOnly, requireDjAuth, async (req, res) => {
+  try {
+    if (!PARTNER_MERCHANT_ID) return res.status(503).json({ error: 'Partner merchant ID not configured' });
+    const djId = req.djId;
+    const trackingId = `${djId}-${Date.now()}`; // unique per request (PayPal best practice)
+    await db.collection('paypalOnboarding').doc(trackingId).set({
+      djId,
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+
+    const accessToken = await getAccessToken();
+    const email = req.djData.email;
+    const response = await axios.post(
+      `${PAYPAL_API}/v2/customer/partner-referrals`,
+      {
+        tracking_id: trackingId,
+        ...(email ? { customer_data: { customer_type: 'MERCHANT', person_details: { email_address: email } } } : {}),
+        partner_config_override: {
+          return_url: `${SERVER_URL}/api/partner/onboarding-return?t=${encodeURIComponent(trackingId)}`,
+          return_url_description: 'Return to PrimeDJ',
+        },
+        operations: [{
+          operation: 'API_INTEGRATION',
+          api_integration_preference: {
+            rest_api_integration: {
+              integration_method: 'PAYPAL',
+              integration_type: 'THIRD_PARTY',
+              third_party_details: { features: ['PAYMENT', 'REFUND', 'PARTNER_FEE'] },
+            },
+          },
+        }],
+        products: ['PPCP'],
+        legal_consents: [{ type: 'SHARE_DATA_CONSENT', granted: true }],
+      },
+      { headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' } }
+    );
+    const actionUrl = (response.data.links || []).find(l => l.rel === 'action_url')?.href;
+    res.json({ onboardingUrl: actionUrl });
+  } catch (err) {
+    console.error('Partner onboard error:', err.response?.data || err.message);
+    res.status(500).json({ error: 'Failed to create onboarding link' });
+  }
+});
+
+// 2) PayPal sends the DJ back here. We ignore any IDs in the URL and ask PayPal who completed onboarding.
+app.get('/api/partner/onboarding-return', partnerOnly, async (req, res) => {
+  try {
+    const trackingId = String(req.query.t || '');
+    const pending = await db.collection('paypalOnboarding').doc(trackingId).get();
+    if (!pending.exists) return res.redirect(`${SITE_URL}/connect-paypal?status=error`);
+    const { djId } = pending.data();
+
+    const token = await getAccessToken();
+    const r = await axios.get(
+      `${PAYPAL_API}/v1/customer/partners/${PARTNER_MERCHANT_ID}/merchant-integrations`,
+      { params: { tracking_id: trackingId }, headers: { Authorization: `Bearer ${token}` } }
+    );
+    const merchantId = r.data.merchant_id;
+    if (!merchantId) return res.redirect(`${SITE_URL}/connect-paypal?status=error`);
+
+    await refreshSellerStatus(djId, merchantId);
+    res.redirect(`${SITE_URL}/connect-paypal?status=done`);
+  } catch (err) {
+    console.error('Partner onboarding-return error:', err.response?.data || err.message);
+    res.redirect(`${SITE_URL}/connect-paypal?status=error`);
+  }
+});
+
+// 3) DJ checks their connection status (also re-checks with PayPal)
+app.get('/api/partner/status', partnerOnly, requireDjAuth, async (req, res) => {
+  try {
+    const d = req.djData;
+    if (!d.paypalMerchantId) return res.json({ connected: false });
+    const s = await refreshSellerStatus(req.djId, d.paypalMerchantId);
+    res.json({
+      connected: true,
+      merchantId: s.paypalMerchantId,
+      email: s.paypalAccountEmail,
+      scopes: s.paypalScopes,
+      ready: s.paypalReadyToTransact,
+      message: sellerMessage(s),
+    });
+  } catch (err) {
+    console.error('Partner status error:', err.response?.data || err.message);
+    res.status(500).json({ error: 'Could not check PayPal status' });
+  }
+});
+
+// 4) DJ disconnects. PrimeDJ cannot revoke permissions at PayPal, so we simply "forget" the account.
+app.post('/api/partner/disconnect', partnerOnly, requireDjAuth, async (req, res) => {
+  try {
+    const del = admin.firestore.FieldValue.delete();
+    await db.collection('users').doc(req.djId).update({
+      paypalMerchantId: del,
+      paypalAccountEmail: del,
+      paypalPaymentsReceivable: del,
+      paypalPrimaryEmailConfirmed: del,
+      paypalConsentGranted: del,
+      paypalScopes: del,
+      paypalReadyToTransact: del,
+      paypalStatusCheckedAt: del,
+    });
+    res.json({ connected: false });
+  } catch (err) {
+    res.status(500).json({ error: 'Could not disconnect' });
+  }
+});
+
+// 5) PayPal webhooks (signature verified). An event only means "re-check this seller".
+app.post('/api/partner/webhook', partnerOnly, async (req, res) => {
+  try {
+    if (!process.env.PAYPAL_WEBHOOK_ID) return res.status(503).json({ error: 'Webhook not configured' });
+    const token = await getAccessToken();
+    const verify = await axios.post(
+      `${PAYPAL_API}/v1/notifications/verify-webhook-signature`,
+      {
+        auth_algo: req.get('paypal-auth-algo'),
+        cert_url: req.get('paypal-cert-url'),
+        transmission_id: req.get('paypal-transmission-id'),
+        transmission_sig: req.get('paypal-transmission-sig'),
+        transmission_time: req.get('paypal-transmission-time'),
+        webhook_id: process.env.PAYPAL_WEBHOOK_ID,
+        webhook_event: req.body,
+      },
+      { headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' } }
+    );
+    if (verify.data.verification_status !== 'SUCCESS') return res.status(400).json({ error: 'Bad signature' });
+
+    const event = req.body;
+    const merchantId = event.resource?.merchant_id || event.resource?.merchant_id_in_paypal;
+    if (merchantId) {
+      const q = await db.collection('users').where('paypalMerchantId', '==', merchantId).limit(1).get();
+      if (!q.empty) {
+        const djId = q.docs[0].id;
+        if (event.event_type === 'MERCHANT.PARTNER-CONSENT.REVOKED') {
+          await db.collection('users').doc(djId).update({ paypalConsentGranted: false, paypalReadyToTransact: false });
+        } else {
+          await refreshSellerStatus(djId, merchantId);
+        }
+      }
+    }
+    res.json({ received: true });
+  } catch (err) {
+    console.error('Partner webhook error:', err.response?.data || err.message);
+    res.status(500).json({ error: 'Webhook failed' });
+  }
+});
+
+// ---- Partner checkout: create order (tip goes to the DJ, PrimeDJ takes the platform fee) ----
+async function createPartnerOrder(req, res) {
+  const { djId, tipAmount } = req.body;
+  const tip = Number(tipAmount);
+  if (!djId) return res.status(400).json({ error: 'djId is required' });
+  if (!(tip >= 1 && tip <= 500)) return res.status(400).json({ error: 'Tip must be between $1 and $500' });
+
+  const djSnap = await db.collection('users').doc(djId).get();
+  const dj = djSnap.exists ? djSnap.data() : null;
+  if (!dj || !dj.paypalMerchantId || !dj.paypalReadyToTransact) {
+    return res.status(409).json({ error: 'This DJ cannot accept PayPal tips right now' });
+  }
+
+  const value = tip.toFixed(2);
+  const fee = Math.round(tip * PLATFORM_FEE_RATE * 100) / 100;
+  const accessToken = await getAccessToken();
+
+  const response = await axios.post(
+    `${PAYPAL_API}/v2/checkout/orders`,
+    {
+      intent: 'CAPTURE',
+      purchase_units: [{
+        reference_id: `tip_${djId}_${Date.now()}`,
+        description: 'PrimeDJ song request tip',
+        custom_id: djId,
+        soft_descriptor: 'PRIMEDJ',
+        amount: {
+          currency_code: 'USD',
+          value,
+          breakdown: { item_total: { currency_code: 'USD', value } },
+        },
+        items: [{
+          name: 'Song request tip',
+          description: `Tip for ${dj.name || 'DJ'}`,
+          quantity: '1',
+          unit_amount: { currency_code: 'USD', value },
+          category: 'DIGITAL_GOODS',
+        }],
+        payee: { merchant_id: dj.paypalMerchantId },
+        payment_instruction: {
+          disbursement_mode: 'INSTANT',
+          ...(fee >= 0.01 ? { platform_fees: [{ amount: { currency_code: 'USD', value: fee.toFixed(2) } }] } : {}),
+        },
+      }],
+      payment_source: {
+        paypal: {
+          experience_context: {
+            shipping_preference: 'NO_SHIPPING',
+            user_action: 'PAY_NOW',
+            return_url: SITE_URL,
+            cancel_url: SITE_URL,
+          },
+        },
+      },
+    },
+    {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        'PayPal-Partner-Attribution-Id': BN_CODE,
+        'PayPal-Request-Id': crypto.randomUUID(),
+      },
+    }
+  );
+  res.json({ orderId: response.data.id });
+}
+
+async function capturePartnerOrder(req, res) {
+  const { orderId, djId } = req.body;
+  if (!djId) return res.status(400).json({ error: 'djId is required' });
+  const djSnap = await db.collection('users').doc(djId).get();
+  const merchantId = djSnap.exists ? djSnap.data().paypalMerchantId : null;
+  if (!merchantId) return res.status(409).json({ error: 'DJ has no connected PayPal account' });
+
+  const accessToken = await getAccessToken();
+  const response = await axios.post(
+    `${PAYPAL_API}/v2/checkout/orders/${orderId}/capture`,
+    {},
+    {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        'PayPal-Partner-Attribution-Id': BN_CODE,
+        'PayPal-Auth-Assertion': authAssertion(merchantId),
+        'PayPal-Request-Id': crypto.randomUUID(),
+      },
+    }
+  );
+  const captureId = response.data.purchase_units?.[0]?.payments?.captures?.[0]?.id || response.data.id;
+  res.json({
+    id: captureId,
+    status: response.data.status,
+    paymentSource: Object.keys(response.data.payment_source || {})[0] || 'paypal',
+    payerEmail: response.data.payer?.email_address || null,
+  });
+}

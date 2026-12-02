@@ -523,7 +523,14 @@ app.post('/api/paypal/capture-order', async (req, res) => {
     res.json({ id: captureId, status: response.data.status });
   } catch (err) {
     console.error('PayPal capture-order error:', err.response?.data || err.message);
-    res.status(500).json({ error: 'Failed to capture PayPal order' });
+    const pp = err.response?.data;
+    res.status(500).json({
+      error: 'Failed to capture PayPal order',
+      // Sandbox only: show PayPal's reason so we can debug. Never exposed in live mode.
+      ...(process.env.PAYPAL_MODE !== 'live' && pp ? {
+        detail: { name: pp.name, message: pp.message, issues: (pp.details || []).map(d => d.issue || d.description), debug_id: pp.debug_id },
+      } : {}),
+    });
   }
 });
 

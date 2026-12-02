@@ -584,7 +584,7 @@ async function refreshSellerStatus(djId, merchantId) {
     paypalStatusCheckedAt: admin.firestore.FieldValue.serverTimestamp(),
   };
   await db.collection('users').doc(djId).update(status);
-  return { ...status, paypalStatusCheckedAt: undefined };
+  return { ...status, paypalStatusCheckedAt: undefined, fields: Object.keys(d), emailFields: ['primary_email', 'email', 'legal_name'].filter(k => d[k]) };
 }
 
 function sellerMessage(s) {
@@ -677,6 +677,8 @@ app.get('/api/partner/status', partnerOnly, requireDjAuth, async (req, res) => {
       scopes: s.paypalScopes,
       ready: s.paypalReadyToTransact,
       message: sellerMessage(s),
+      debugFields: s.fields,        // temporary: which fields PayPal returned
+      debugEmailFields: s.emailFields,
     });
   } catch (err) {
     console.error('Partner status error:', err.response?.data || err.message);

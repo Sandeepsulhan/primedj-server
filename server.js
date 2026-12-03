@@ -10,6 +10,7 @@ admin.initializeApp({
 });
 
 const db = admin.firestore();
+const SERVER_ENV = process.env.PAYPAL_MODE === 'live' ? 'live' : 'sandbox';
 const app = express();
 app.use(cors());
 app.use(express.json());
@@ -168,6 +169,8 @@ app.post('/requests', async (req, res) => {
     }
 
     const request = {
+      // Which PayPal environment took the payment, so only the matching server refunds it
+      ...(paymentIntentId && tipAmount > 0 ? { paypalEnv: SERVER_ENV } : {}),
       ...(promo ? { promoCode: promo.id } : {}),
       ...(directMerchantId ? { paypalMerchantId: directMerchantId, paypalPayoutStatus: 'direct' } : {}),
       djId,
@@ -227,47 +230,74 @@ app.get('/requests/:djId', async (req, res) => {
   }
 });
 
-// ─── UPDATE REQUEST STATUS ────────────────────────────────
-app.patch('/requests/:requestId', async (req, res) => {
+// ─── REFUNDS ──────────────────────────────────────────────
+// The DJ app declines a request by writing status:'declined' straight to Firestore, so the
+// server watches for that and refunds the guest. Safe to call repeatedly: the first call
+// claims the refund inside a transaction, later calls do nothing.
+async function refundDeclinedRequest(requestId) {
+  const ref = db.collection('requests').doc(requestId);
+  const claimed = await db.runTransaction(async (t) => {
+    const snap = await t.get(ref);
+    const d = snap.data();
+    if (!d || d.status !== 'declined' || !d.paymentIntentId || !(d.tipAmount > 0)) return null;
+    if (d.refundStatus) return null;               // already refunded / in progress / failed
+    if (d.paypalEnv !== SERVER_ENV) return null;   // payment belongs to the other environment
+    t.update(ref, { refundStatus: 'processing', refundStartedAt: admin.firestore.FieldValue.serverTimestamp() });
+    return d;
+  });
+  if (!claimed) return;
+
+  try {
+    const accessToken = await getAccessToken();
+    const headers = {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+      'PayPal-Request-Id': `refund-${requestId}`,  // PayPal ignores duplicates of the same refund
+    };
+    if (PARTNER_MODE && claimed.paypalMerchantId) {
+      // Refund on behalf of the DJ whose account received the tip
+      headers['PayPal-Auth-Assertion'] = authAssertion(claimed.paypalMerchantId);
+      headers['PayPal-Partner-Attribution-Id'] = BN_CODE;
+    }
+    const r = await axios.post(
+      `${PAYPAL_API}/v2/payments/captures/${claimed.paymentIntentId}/refund`,
+      {},
+      { headers }
+    );
+    await ref.update({ refundStatus: 'refunded', refundId: r.data.id || null, refundedAt: admin.firestore.FieldValue.serverTimestamp() });
+    console.log(`PayPal refund issued for capture ${claimed.paymentIntentId} (request ${requestId}), refund ${r.data.id}`);
+  } catch (err) {
+    const detail = err.response?.data || err.message;
+    console.error('PayPal refund failed:', JSON.stringify(detail));
+    await ref.update({ refundStatus: 'failed', refundError: JSON.stringify(detail).slice(0, 500) }).catch(() => {});
+  }
+}
+
+// Watch for declined requests paid in this server's PayPal environment
+db.collection('requests')
+  .where('status', '==', 'declined')
+  .where('paypalEnv', '==', SERVER_ENV)
+  .onSnapshot(
+    (snap) => snap.docChanges().forEach((c) => {
+      if (c.type !== 'removed') refundDeclinedRequest(c.doc.id).catch((e) => console.error('Refund watcher error:', e.message));
+    }),
+    (err) => console.error('Refund watcher stopped:', err.message)
+  );
+
+// ─── UPDATE REQUEST STATUS (DJ must be signed in and own the request) ──
+app.patch('/requests/:requestId', requireDjAuth, async (req, res) => {
   try {
     const { status } = req.body;
     if (!['accepted', 'declined', 'played'].includes(status)) {
       return res.status(400).json({ error: 'Invalid status' });
     }
-
     const docRef = db.collection('requests').doc(req.params.requestId);
     const docSnap = await docRef.get();
+    if (!docSnap.exists) return res.status(404).json({ error: 'Request not found' });
+    if (docSnap.data().djId !== req.djId) return res.status(403).json({ error: 'Not your request' });
 
-    if (!docSnap.exists) {
-      return res.status(404).json({ error: 'Request not found' });
-    }
-
-    const requestData = docSnap.data();
-
-    if (status === 'declined' && requestData.paymentIntentId && requestData.tipAmount > 0) {
-      try {
-        const accessToken = await getAccessToken();
-        const refundHeaders = { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' };
-        if (PARTNER_MODE && requestData.paypalMerchantId) {
-          // Refund on behalf of the DJ whose account received the tip
-          refundHeaders['PayPal-Auth-Assertion'] = authAssertion(requestData.paypalMerchantId);
-        }
-        await axios.post(
-          `${PAYPAL_API}/v2/payments/captures/${requestData.paymentIntentId}/refund`,
-          {},
-          { headers: refundHeaders }
-        );
-        console.log(`PayPal refund issued for capture: ${requestData.paymentIntentId}`);
-      } catch (refundError) {
-        console.error('PayPal refund failed:', refundError.response?.data || refundError.message);
-      }
-    }
-
-    await docRef.update({
-      status,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
-
+    await docRef.update({ status, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+    // The Firestore watcher issues the refund when status becomes 'declined'
     res.json({ success: true, status });
   } catch (error) {
     res.status(500).json({ error: error.message });

@@ -367,6 +367,7 @@ app.get('/api/paypal/onboarding-complete', async (req, res) => {
 });
 
 const axios = require('axios');
+require('./apiLog'); // sandbox-only PayPal API call logging (no-op in live mode)
 const { getAccessToken, PAYPAL_API, BN_CODE, authAssertion } = require('./paypalClient');
 
 // PARTNER_MODE=true turns on the PayPal Complete Payments (partner) flow:

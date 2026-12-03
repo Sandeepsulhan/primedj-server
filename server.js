@@ -646,7 +646,8 @@ app.post('/api/partner/onboard', partnerOnly, requireDjAuth, async (req, res) =>
     });
 
     const accessToken = await getAccessToken();
-    const email = req.djData.email;
+    // Pre-fill the DJ's email only in live. In sandbox it can collide with test personal accounts.
+    const email = SERVER_ENV === 'live' ? req.djData.email : null;
     const response = await axios.post(
       `${PAYPAL_API}/v2/customer/partner-referrals`,
       {

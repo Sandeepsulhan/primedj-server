@@ -46,6 +46,7 @@ app.get('/dj/:djId', async (req, res) => {
       partnerMode: PARTNER_MODE,
       paypalReady: PARTNER_MODE ? !!data.paypalReadyToTransact : true,
       paypalClientId: PARTNER_MODE ? process.env.PAYPAL_CLIENT_ID : null,
+      payLaterEnabled: data.payLaterEnabled !== false,
     });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -729,6 +730,17 @@ app.get('/api/partner/onboarding-return', partnerOnly, async (req, res) => {
   }
 });
 
+// Pay Later offers: on by default, the DJ can turn them off
+app.post('/api/partner/settings', partnerOnly, requireDjAuth, async (req, res) => {
+  try {
+    if (typeof req.body.payLaterEnabled !== 'boolean') return res.status(400).json({ error: 'payLaterEnabled must be true or false' });
+    await db.collection('users').doc(req.djId).update({ payLaterEnabled: req.body.payLaterEnabled });
+    res.json({ payLaterEnabled: req.body.payLaterEnabled });
+  } catch (err) {
+    res.status(500).json({ error: 'Could not save setting' });
+  }
+});
+
 // 3) DJ checks their connection status (also re-checks with PayPal)
 app.get('/api/partner/status', partnerOnly, requireDjAuth, async (req, res) => {
   try {
@@ -743,6 +755,7 @@ app.get('/api/partner/status', partnerOnly, requireDjAuth, async (req, res) => {
       scopes: s.paypalScopes,
       ready: s.paypalReadyToTransact,
       message: sellerMessage(s),
+      payLaterEnabled: d.payLaterEnabled !== false, // on by default
       debugFields: s.fields,        // temporary: which fields PayPal returned
       debugEmailFields: s.emailFields,
     });

@@ -861,7 +861,6 @@ async function createPartnerOrder(req, res) {
           experience_context: {
             shipping_preference: 'NO_SHIPPING',
             user_action: 'PAY_NOW',
-            app_switch_preference: true,
             return_url: SITE_URL,
             cancel_url: SITE_URL,
           },

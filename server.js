@@ -270,6 +270,31 @@ async function refundDeclinedRequest(requestId) {
     const detail = err.response?.data || err.message;
     console.error('PayPal refund failed:', JSON.stringify(detail));
     await ref.update({ refundStatus: 'failed', refundError: JSON.stringify(detail).slice(0, 500) }).catch(() => {});
+
+    // Tell the DJ the refund could not be completed (e.g. not enough balance in their PayPal account)
+    try {
+      const issue = JSON.stringify(detail);
+      const lowBalance = /INSUFFICIENT|BALANCE|FUNDS/i.test(issue);
+      const djDoc = await db.collection('users').doc(claimed.djId).get();
+      const pushToken = djDoc.exists ? djDoc.data().expoPushToken : null;
+      if (pushToken) {
+        await fetch('https://exp.host/--/api/v2/push/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            to: pushToken,
+            title: 'Refund could not be completed',
+            body: lowBalance
+              ? `Your PayPal balance is too low to refund the $${claimed.tipAmount} tip for "${claimed.song}". Add funds, or refund it from your PayPal account.`
+              : `We couldn't refund the $${claimed.tipAmount} tip for "${claimed.song}". Please refund it from your PayPal account.`,
+            sound: 'default',
+            data: { requestId },
+          }),
+        });
+      }
+    } catch (pushErr) {
+      console.error('Refund-failure notification failed:', pushErr.message);
+    }
   }
 }
 
@@ -836,6 +861,7 @@ async function createPartnerOrder(req, res) {
           experience_context: {
             shipping_preference: 'NO_SHIPPING',
             user_action: 'PAY_NOW',
+            app_switch_preference: true,
             return_url: SITE_URL,
             cancel_url: SITE_URL,
           },
